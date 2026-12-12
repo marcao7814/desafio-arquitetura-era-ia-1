@@ -35,11 +35,31 @@ services:
       # concorrendo com o build de outras imagens — pode passar de 80s (40x2s)
       # na primeira vez. start_period evita falhas nesse período de contarem
       # para o limite de retries (achado na verificação final em clone limpo).
-      start_period: 60s
+      # Com o Docker Desktop recém-iniciado (cache frio), a subida do LiteLLM
+      # chegou a ~4min48s (preparo do Prisma CLI + migrate + import); 60s não
+      # bastava. start_period só adia a contagem de falhas: o serviço fica
+      # healthy no primeiro check que passar, então não atrasa subidas rápidas.
+      start_period: 300s
     depends_on:
       provider-fake:
         condition: service_healthy
       db:
+        condition: service_healthy
+
+  gateway-init:
+    # Execução única: cria a virtual key do app no gateway (sem passo manual)
+    # e termina. Reusa a imagem do gateway (já tem Python), nada novo a baixar.
+    # Justificativa: docs/adr/0009-servico-gateway-init.md
+    image: ghcr.io/berriai/litellm:v1.102.1
+    entrypoint: ["python", "/bootstrap/bootstrap_app_key.py"]
+    environment:
+      GATEWAY_MASTER_KEY: ${GATEWAY_MASTER_KEY}
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY}
+    volumes:
+      - ./gateway/bootstrap_app_key.py:/bootstrap/bootstrap_app_key.py:ro
+    restart: "no"
+    depends_on:
+      gateway:
         condition: service_healthy
 
   edge:
@@ -70,3 +90,5 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+      gateway-init:
+        condition: service_completed_successfully

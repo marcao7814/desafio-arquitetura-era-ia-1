@@ -76,6 +76,14 @@
 
 **Mudança no plano:** o critério de pronto geral já previa "nenhum componente de feature, nem o componente que fala com o gateway, está na zona de dor" — mantido, mas a *verificação* desse critério específico fica adiada para depois da Fase 5 (resiliência), não para o fim da Fase 4 (`v2-decoupled`). Isso é consistente com specs.md R3, cujo critério de aceite rígido ("não podem ser exceção") é escopado à tag `main`, não à `v2-decoupled`. Registrado aqui para não esquecer de revisitar na Fase 5.
 
+## Segunda revisão (depois da Fase 5)
+
+**A previsão da primeira revisão não se confirmou.** Na Fase 5, timeout, retry com backoff e os dois fallbacks foram para o **gateway** ([ADR 0002](adr/0002-resiliencia-e-fallback.md)), e não para a aplicação. Retry na app *e* no gateway multiplicaria as tentativas, o que o `/admin/calls` mostraria na hora. Por isso o SDK da app ficou com `max_retries=0`. O adapter continuou deliberadamente simples, sem colaboradores internos, e `adapters.gateway` chegou ao fim da Fase 5 ainda na zona de dor (`Ce=0`).
+
+**O que foi descartado:** criar colaboradores internos (política de retry, mapeador de erros) só para subir `Ce`. Eles não teriam função nenhuma, já que o gateway faz esse trabalho. Seria exatamente "desenhar o código em função da fórmula".
+
+**O que mudou no plano e por quê:** o critério de pronto foi mantido. O caminho para cumpri-lo trocou "decompor o adapter" por "encapsular a configuração do gateway no próprio adapter". A medição da `v2-decoupled` mostrou um sintoma real: o `main` importava `config` só para repassar URL, credencial e teto de tokens a um componente que ele apenas constrói. Mover essa leitura para o adapter tirou do composition root detalhes de conexão com o gateway, que ele não usa. O `Ce` do `main` caiu de 7 para 6 e o do adapter subiu de 0 para 1. A leitura crítica completa, incluindo o custo dessa escolha e o fato de `I=0,50` ser a fronteira exata, está no [ADR 0005](adr/0005-metrica-excecoes.md#leitura-crítica-por-que-isso-não-é-desenhar-o-código-para-a-fórmula).
+
 ## Handoff para o agente de IA
 
 **Agente:** Claude Code (Sonnet 5), nesta mesma sessão interativa — não um agente externo separado; o "handoff" é o brief abaixo, aceito ou rejeitado pelos mesmos juízes que valeriam para qualquer agente.

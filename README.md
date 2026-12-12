@@ -75,7 +75,18 @@ docker compose up -d --build --wait
 curl -s localhost:8000/health   # 200 {"status":"ok"}
 ```
 
-Sobe 4 serviços: `provider-fake`, `gateway` (AI Gateway, LiteLLM — ver [gateway/config.yaml](gateway/config.yaml)), `app` e `edge`. O `app` só recebe `GATEWAY_BASE_URL`/`GATEWAY_API_KEY`; as chaves do `provider-fake` ficam só no ambiente do `gateway` (ver `compose.yaml`).
+Sobe 6 serviços:
+
+- `provider-fake`
+- `db`: Postgres, usado só pelo gateway (ver [ADR 0001](docs/adr/0001-banco-de-dados-do-gateway.md))
+- `gateway`: o AI Gateway, LiteLLM (ver [gateway/config.yaml](gateway/config.yaml))
+- `gateway-init`: execução única que cria a virtual key da app e termina com `Exited (0)` (ver [ADR 0009](docs/adr/0009-servico-gateway-init.md))
+- `app`
+- `edge`
+
+O `app` só recebe `GATEWAY_BASE_URL` e `GATEWAY_API_KEY`. Esta última é uma virtual key restrita às capacidades lógicas, não a master key do gateway. As chaves do `provider-fake` ficam só no ambiente do `gateway` (ver `compose.yaml`).
+
+Na primeira subida, ou com o Docker recém-iniciado, o gateway pode levar alguns minutos para ficar saudável: ele prepara o Prisma e migra o banco. O `--wait` tolera até ~6 min (`start_period: 300s` no healthcheck).
 
 ### Testes de caracterização
 
@@ -100,7 +111,7 @@ Gera `metrics/results/<nome-da-tag>.csv` e o `.png` correspondente (gráfico A×
 
 Leitura dos três gráficos (`v1-coupled`, `v2-decoupled`, `main`) e as exceções declaradas.
 
-**v1-coupled → v2-decoupled:** `llm.py` (zona de dor, `Ca=4`) foi extinto; em seu lugar, `ports.py` (um `Protocol`, `A=1,00`, fora da zona de dor) e `adapters/gateway.py` (único componente de `app/` que fala com o gateway, importado só por `main.py`). As 4 features mantêm exatamente a mesma leitura de `v1` (`I` e `D` inalterados) — a refatoração trocou *quem* elas importam (de um módulo concreto para uma abstração), não *quanto* elas importam. `adapters.gateway` continua na zona de dor nesta tag (`Ca=1`, já no mínimo possível, mas `Ce=0` ⇒ `I=0`): é um achado registrado em [docs/refactoring-plan.md](docs/refactoring-plan.md#revisão-do-plano) e não é resolvido artificialmente aqui — a expectativa é que a Fase 5 (retry/backoff/fallback) decomponha esse adapter em colaboradores internos reais, subindo `Ce` organicamente. O critério de aceite que proíbe exceção para este componente é escopado à tag `main`, não a esta.
+**v1-coupled → v2-decoupled:** `llm.py` (zona de dor, `Ca=4`) foi extinto; em seu lugar, `ports.py` (um `Protocol`, `A=1,00`, fora da zona de dor) e `adapters/gateway.py` (único componente de `app/` que fala com o gateway, importado só por `main.py`). As 4 features mantêm exatamente a mesma leitura de `v1` (`I` e `D` inalterados) — a refatoração trocou *quem* elas importam (de um módulo concreto para uma abstração), não *quanto* elas importam. `adapters.gateway` continua na zona de dor nesta tag (`Ca=1`, já no mínimo possível, mas `Ce=0` ⇒ `I=0`): é um achado registrado em [docs/refactoring-plan.md](docs/refactoring-plan.md#revisão-do-plano) e não é resolvido artificialmente aqui. A expectativa da época, de que a Fase 5 (retry/backoff/fallback) decomporia esse adapter, não se confirmou: a resiliência foi para o gateway. A [segunda revisão do plano](docs/refactoring-plan.md#segunda-revisão-depois-da-fase-5) registra o que mudou. O critério de aceite que proíbe exceção para este componente é escopado à tag `main`, não a esta.
 
 **Leitura do gráfico da v1-coupled:**
 
@@ -145,11 +156,11 @@ Nesta tag, `adapters.gateway` ainda está na zona de dor: é o componente novo q
 | `config` | 6 | 0 | 0,00 | 0,00 | 1,00 | **sim — exceção declarada** |
 | `schemas` | 5 | 0 | 0,00 | 0,00 | 1,00 | **sim — exceção declarada** |
 
-Entre a `v2-decoupled` e a `main`, `adapters.gateway` saiu da zona de dor: passou a depender de `config` para sua própria configuração (URL/chave do gateway), em vez de recebê-la via parâmetros do composition root — `Ce` subiu de 0 para 1 (`I` foi de 0,00 para 0,50, que não é `<0,50`). Essa mudança segue o mesmo padrão já usado por `classification`/`suggestion`/`extraction`/`report` (cada um lê sua própria config), não foi desenhada só para mexer no número. `config.py` e `schemas.py` continuam na zona de dor mecanicamente e são declarados exceção — nenhum dos dois é feature nem o componente que chama o gateway, e nenhum tem comportamento (só tipos de valor e constantes). Nenhum componente de feature está na zona de dor. Detalhe e evidência completa em [docs/adr/0005-metrica-excecoes.md](docs/adr/0005-metrica-excecoes.md).
+Entre a `v2-decoupled` e a `main`, `adapters.gateway` saiu da zona de dor: passou a depender de `config` para sua própria configuração (URL/chave do gateway), em vez de recebê-la via parâmetros do composition root — `Ce` subiu de 0 para 1 (`I` foi de 0,00 para 0,50, que não é `<0,50`). A métrica apontou um sintoma real. Na `v2-decoupled`, o `main` importava `config` só para repassar URL, credencial e teto de tokens a um componente que ele apenas constrói. Agora esses detalhes de conexão ficam só no adapter, e o `main` deixou de importar `config` (`Ce` de 7 para 6). É o mesmo critério das features, que leem a própria capacidade em `config`. A escolha tem um custo, e `I=0,50` é a fronteira exata da zona. As duas coisas estão registradas na [leitura crítica do ADR 0005](docs/adr/0005-metrica-excecoes.md#leitura-crítica-por-que-isso-não-é-desenhar-o-código-para-a-fórmula). `config.py` e `schemas.py` continuam na zona de dor mecanicamente e são declarados exceção — nenhum dos dois é feature nem o componente que chama o gateway, e nenhum tem comportamento (só tipos de valor e constantes). Nenhum componente de feature está na zona de dor. Detalhe e evidência completa em [docs/adr/0005-metrica-excecoes.md](docs/adr/0005-metrica-excecoes.md).
 
 ## Tabela de capacidades
 
-Configuração completa em [gateway/config.yaml](gateway/config.yaml). Número máximo de tentativas por destino (primário, fallback técnico e modelo fraco, quando existe): **2** (1 chamada + 1 retry — `litellm_settings.num_retries: 1`).
+Configuração completa em [gateway/config.yaml](gateway/config.yaml). Número máximo de tentativas por destino (primário, fallback técnico e modelo fraco, quando existe): **2** (1 chamada + 1 retry — `litellm_settings.num_retries: 1`). Entre as duas tentativas há backoff exponencial do gateway: 0,5 s × 2^n + jitter de até 0,75 s (ou o `Retry-After` do provider). Com 1 retry, a espera fica entre 0,5 s e 1,25 s. Medido: 1,29 s entre as tentativas em `/admin/calls` (detalhe no [ADR 0002](docs/adr/0002-resiliencia-e-fallback.md)).
 
 | Capacidade lógica | Feature | Modelo primário | Fallback técnico | Fallback com modelo fraco | Timeout |
 |---|---|---|---|---|---|
@@ -280,9 +291,10 @@ Rascunho e histórico de cada decisão (contexto, opções descartadas) em [docu
 |---|---|---|
 | [0001](docs/adr/0001-banco-de-dados-do-gateway.md) | software | Postgres para persistir chaves virtuais do gateway |
 | [0002](docs/adr/0002-resiliencia-e-fallback.md) | solução | Timeout por capacidade, retry limitado (2/destino), fallback técnico entre providers e fallback com modelo fraco decidido por feature com evidência real |
-| [0003](docs/adr/0003-governanca-chaves.md) | software | Chaves de demonstração para orçamento e limite de requisições, criadas por script |
+| [0003](docs/adr/0003-governanca-chaves.md) | software | App usa virtual key própria (não a master key); chaves de demonstração para orçamento e limite de requisições, criadas por script |
 | [0004](docs/adr/0004-modo-de-execucao.md) | software | Modo de execução por feature: F1/F4 síncrono, F2 streaming, F3 assíncrono |
 | [0005](docs/adr/0005-metrica-excecoes.md) | software | `adapters.gateway` corrigido estruturalmente; `config`/`schemas` declarados exceção |
 | [0006](docs/adr/0006-posicao-e-escolha-do-gateway.md) | solução | LiteLLM Proxy como fronteira entre `app/` e os providers |
 | [0007](docs/adr/0007-capacidades-logicas.md) | software | Uma capacidade lógica por tarefa (`helpdesk-<tarefa>`) |
 | [0008](docs/adr/0008-politica-corporativa-providers-orcamento.md) | corporativa | Providers aceitos e teto de gasto aplicado como orçamento no gateway |
+| [0009](docs/adr/0009-servico-gateway-init.md) | software | Serviço de execução única `gateway-init` cria a virtual key da app na subida, sem passo manual |
