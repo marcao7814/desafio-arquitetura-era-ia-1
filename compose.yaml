@@ -36,10 +36,11 @@ services:
       # na primeira vez. start_period evita falhas nesse período de contarem
       # para o limite de retries (achado na verificação final em clone limpo).
       # Com o Docker Desktop recém-iniciado (cache frio), a subida do LiteLLM
-      # chegou a ~4min48s (preparo do Prisma CLI + migrate + import); 60s não
+      # chegou a ~4min48s (preparo do Prisma CLI + migrate + import), e a
+      # ~5min39s num clone limpo com o build das imagens concorrendo; 60s não
       # bastava. start_period só adia a contagem de falhas: o serviço fica
       # healthy no primeiro check que passar, então não atrasa subidas rápidas.
-      start_period: 300s
+      start_period: 600s
     depends_on:
       provider-fake:
         condition: service_healthy

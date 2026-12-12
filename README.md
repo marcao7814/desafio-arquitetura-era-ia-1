@@ -86,7 +86,7 @@ Sobe 6 serviços:
 
 O `app` só recebe `GATEWAY_BASE_URL` e `GATEWAY_API_KEY`. Esta última é uma virtual key restrita às capacidades lógicas, não a master key do gateway. As chaves do `provider-fake` ficam só no ambiente do `gateway` (ver `compose.yaml`).
 
-Na primeira subida, ou com o Docker recém-iniciado, o gateway pode levar alguns minutos para ficar saudável: ele prepara o Prisma e migra o banco. O `--wait` tolera até ~6 min (`start_period: 300s` no healthcheck).
+Na primeira subida, ou com o Docker recém-iniciado, o gateway pode levar alguns minutos para ficar saudável: ele prepara o Prisma e migra o banco. O `--wait` tolera até ~11 min (`start_period: 600s` no healthcheck). Num clone limpo nesta máquina de desenvolvimento, o gateway levou 5m39s e a subida inteira 8m25s.
 
 ### Testes de caracterização
 
