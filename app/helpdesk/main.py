@@ -16,9 +16,24 @@ app = FastAPI(title="Helpdesk")
 gateway = LiteLLMGateway()
 
 # Orçamento de latência síncrono (requisito 6): nenhuma feature síncrona pode
-# ficar pendurada além disso — responde com sucesso (via fallback do gateway)
-# ou erro explícito.
-SYNC_TIMEOUT_SECONDS = 15
+# ficar pendurada além de 15s medidos na borda — responde com sucesso (via
+# fallback do gateway) ou erro explícito. 13s aqui deixa folga para a borda,
+# o polling do threadpool e a serialização (medido: teto de 15s na app virava
+# 15,1-15,2s no cliente). Cabe o caminho "primário travado" da F1/F4:
+# 2 x 3s de timeout + backoff + fallback ~= 10-11s (gateway/config.yaml).
+SYNC_TIMEOUT_SECONDS = 13
+
+
+async def _run_sync_feature(feature, ticket: TicketInput, timeout_detail: str):
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(feature, ticket, gateway), timeout=SYNC_TIMEOUT_SECONDS)
+    except TimeoutError:  # asyncio.TimeoutError é o builtin TimeoutError (3.11+)
+        raise HTTPException(status_code=503, detail=timeout_detail)
+    except ConnectionError as exc:
+        # Gateway esgotou tentativas e fallbacks (ex.: F4 sem nenhum large,
+        # que por decisão do ADR 0002 não cai para mini): erro explícito.
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 @app.get("/health")
@@ -28,11 +43,8 @@ def health():
 
 @app.post("/tickets/classification")
 async def classify_ticket(ticket: TicketInput) -> Classification:
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(classification.classify, ticket, gateway), timeout=SYNC_TIMEOUT_SECONDS)
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=503, detail="Tempo esgotado ao classificar o ticket")
+    return await _run_sync_feature(
+        classification.classify, ticket, "Tempo esgotado ao classificar o ticket")
 
 
 @app.post("/tickets/reply-suggestion")
@@ -58,11 +70,8 @@ def suggest_reply(ticket: TicketInput) -> StreamingResponse:
 
 @app.post("/tickets/extraction")
 async def extract_order_data(ticket: TicketInput) -> OrderData:
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(extraction.extract, ticket, gateway), timeout=SYNC_TIMEOUT_SECONDS)
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=503, detail="Tempo esgotado ao extrair dados do ticket")
+    return await _run_sync_feature(
+        extraction.extract, ticket, "Tempo esgotado ao extrair dados do ticket")
 
 
 @app.post("/reports/topics")

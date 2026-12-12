@@ -29,12 +29,15 @@ def start_topics_job(period: PeriodInput) -> str:
 def run_topics_job(job_id: str, period: PeriodInput, gateway: CompletionGateway) -> None:
     with _jobs_lock:
         _jobs[job_id]["state"] = "running"
+    batch_label = "leitura dos tickets"
     try:
         selected = tickets.in_period(period.start, period.end)
 
         # O mês inteiro não cabe numa chamada: processa em lotes, um depois do outro.
         totals: dict[str, dict] = {}
+        n_batches = -(-len(selected) // config.TICKETS_PER_CALL)
         for first in range(0, len(selected), config.TICKETS_PER_CALL):
+            batch_label = f"lote {first // config.TICKETS_PER_CALL + 1}/{n_batches}"
             batch = selected[first:first + config.TICKETS_PER_CALL]
             content = "\n".join(f"[{t['id']}] {t['text']}" for t in batch)
             answer = json.loads(gateway.complete(config.REPORT_CAPABILITY, "topics", content))
@@ -54,10 +57,20 @@ def run_topics_job(job_id: str, period: PeriodInput, gateway: CompletionGateway)
         with _jobs_lock:
             _jobs[job_id]["state"] = "done"
             _jobs[job_id]["result"] = report
+    except (ConnectionError, TimeoutError) as exc:
+        # Mensagem já curta e sem detalhes internos do gateway (ver
+        # ports.CompletionGateway e adapters/gateway.py).
+        _fail(job_id, f"Falha no {batch_label}: {exc}")
     except Exception as exc:
-        with _jobs_lock:
-            _jobs[job_id]["state"] = "failed"
-            _jobs[job_id]["reason"] = str(exc)
+        # Qualquer outro erro (ex.: resposta fora do formato) também termina em
+        # failed: a tarefa nunca fica presa em running.
+        _fail(job_id, f"Falha no {batch_label}: erro inesperado ({type(exc).__name__})")
+
+
+def _fail(job_id: str, reason: str) -> None:
+    with _jobs_lock:
+        _jobs[job_id]["state"] = "failed"
+        _jobs[job_id]["reason"] = reason
 
 
 def job_status(job_id: str) -> dict:

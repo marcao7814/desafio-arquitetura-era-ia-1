@@ -6,7 +6,7 @@
 
 O helpdesk de uma loja online tem 4 features de IA (classificação de ticket, sugestão de resposta, relatório de temas e extração de dados de pedido) acopladas diretamente a dois providers (OpenAI e Anthropic), de forma síncrona e sem resiliência. O objetivo deste trabalho é levar essa aplicação a um estado em que trocar de modelo ou de provider seja mudança de configuração — não um projeto — passando por: diagnóstico medido da v1, testes de caracterização, medição de acoplamento, refatoração assistida por agente atrás de um AI Gateway, e decisão explícita do modo de execução de cada feature.
 
-**Status atual:** `main` — todas as 7 fases do [plano de execução](documentacao/plan.md) concluídas. A aplicação fala com os providers exclusivamente por um AI Gateway (LiteLLM, serviços `gateway`+`db` no compose), usando capacidades lógicas (`helpdesk-classify`, `helpdesk-suggest`, `helpdesk-topics`, `helpdesk-extract`) com timeout explícito, retry limitado, fallback técnico entre providers e fallback com modelo fraco decidido por feature (ligado para F1/F2/F3, desligado para F4 — ver Tabela de fallback), mais governança mínima (orçamento + limite de requisições). Nenhuma chave de provider chega ao serviço `app`. Cada feature tem o modo de execução decidido no contrato (requisito 6): **F1 e F4 síncronos** (timeout de 15s, erro explícito se estourar), **F2 em streaming** (SSE) e **F3 assíncrono** (`202` → polling → `303`). Com isso, as 4 dores do diagnóstico da v1 abaixo estão resolvidas: o relatório não trava mais o cliente (assíncrono), a sugestão mostra texto incremental (streaming), um provider instável não derruba mais o helpdesk (fallback técnico/fraco) e a troca de modelo é só configuração do gateway (ver Troca de modelo).
+**Status atual:** `main` — todas as 7 fases do [plano de execução](documentacao/plan.md) concluídas. A aplicação fala com os providers exclusivamente por um AI Gateway (LiteLLM, serviços `gateway`+`db` no compose), usando capacidades lógicas (`helpdesk-classify`, `helpdesk-suggest`, `helpdesk-topics`, `helpdesk-extract`) com timeout explícito, retry limitado, fallback técnico entre providers e fallback com modelo fraco decidido por feature (ligado para F1/F2/F3, desligado para F4 — ver Tabela de fallback), mais governança mínima (orçamento + limite de requisições). Nenhuma chave de provider chega ao serviço `app`. Cada feature tem o modo de execução decidido no contrato (requisito 6): **F1 e F4 síncronos** (teto de 13s na app, para responder em menos de 15s na borda; se estourar ou se o gateway esgotar os fallbacks, `503` explícito em JSON), **F2 em streaming** (SSE) e **F3 assíncrono** (`202` → polling → `303`). Com isso, as 4 dores do diagnóstico da v1 abaixo estão resolvidas: o relatório não trava mais o cliente (assíncrono), a sugestão mostra texto incremental (streaming), um provider instável não derruba mais o helpdesk (fallback técnico/fraco) e a troca de modelo é só configuração do gateway (ver Troca de modelo).
 
 ## Diagnóstico da v1
 
@@ -164,10 +164,10 @@ Configuração completa em [gateway/config.yaml](gateway/config.yaml). Número m
 
 | Capacidade lógica | Feature | Modelo primário | Fallback técnico | Fallback com modelo fraco | Timeout |
 |---|---|---|---|---|---|
-| `helpdesk-classify` | F1 Classificação | `openai/gpt-fake-large` | `anthropic/claude-fake-large` | `openai/gpt-fake-mini` | 4s |
+| `helpdesk-classify` | F1 Classificação | `openai/gpt-fake-large` | `anthropic/claude-fake-large` | `openai/gpt-fake-mini` | 3s |
 | `helpdesk-suggest` | F2 Sugestão de resposta | `anthropic/claude-fake-large` | `openai/gpt-fake-large` | `anthropic/claude-fake-mini` | 20s |
 | `helpdesk-topics` | F3 Relatório de temas | `anthropic/claude-fake-large` | `openai/gpt-fake-large` | `anthropic/claude-fake-mini` | 15s |
-| `helpdesk-extract` | F4 Extração de dados | `openai/gpt-fake-large` | `anthropic/claude-fake-large` | **nenhum** | 4s |
+| `helpdesk-extract` | F4 Extração de dados | `openai/gpt-fake-large` | `anthropic/claude-fake-large` | **nenhum** | 3s |
 
 Timeout calibrado pela latência real de cada tarefa em modo normal (classify/extract ~1,1s; topics ~9,8s/lote; suggest ~15,9s sem streaming) — um valor único e baixo quebraria `suggest`/`topics` em operação normal, não só em falha. Detalhe em [docs/adr/0002-resiliencia-e-fallback.md](docs/adr/0002-resiliencia-e-fallback.md).
 
@@ -180,9 +180,9 @@ Decisão por feature, com evidência real (`large` vs `mini` nas 4 tarefas, [scr
 | F1 Classificação | Responde via `gpt-fake-mini` (`200`) | 0/4 divergências nos testes — `category`/`priority` idênticos ao `large` |
 | F2 Sugestão de resposta | Responde via `claude-fake-mini` (`200`), texto mais curto | 2/2 divergências, mas texto coerente; atendente revisa antes de enviar |
 | F3 Relatório de temas | Responde via `claude-fake-mini` (`200`) | 0 divergências nos 15 temas/contagens testados (dia 2026-08-01) |
-| F4 Extração de dados | Falha explícita (`500`) — **sem fallback para `mini`** | 2/3 divergências; `mini` confundiu o número da nota fiscal com o número do pedido — erro real, não hipotético, numa feature sem revisão humana |
+| F4 Extração de dados | Falha explícita: `503` com `{"detail": "Capacidade helpdesk-extract indisponível: ..."}` — **sem fallback para `mini`** | 2/3 divergências; `mini` confundiu o número da nota fiscal com o número do pedido — erro real, não hipotético, numa feature sem revisão humana |
 
-Testado nesta sessão: com os dois `large` de uma capacidade em `error_500`, `helpdesk-classify`/`helpdesk-suggest`/`helpdesk-topics` respondem `200` via `mini`; `helpdesk-extract` responde `500`.
+Testado nesta sessão: com os dois `large` de uma capacidade em `error_500`, `helpdesk-classify`/`helpdesk-suggest`/`helpdesk-topics` respondem `200` via `mini`; a F4 responde `503` com motivo em JSON.
 
 ## Fluxos
 
@@ -196,7 +196,7 @@ curl -s -X POST localhost:8000/tickets/classification -H "Content-Type: applicat
 # 200 {"ticket_id": "TK-00042", "category": "delivery", "priority": "high"}
 ```
 
-Timeout de 15s no nível da aplicação: se estourar, responde `503` explícito em vez de ficar pendurada.
+Teto de 13s na aplicação, para que a resposta chegue à borda em menos de 15s mesmo com o provider travado. Se estourar, ou se o gateway esgotar tentativas e fallbacks, a app responde `503` com o motivo em JSON (`{"detail": "..."}`) em vez de ficar pendurada.
 
 ### F2 — Sugestão de resposta (streaming/SSE)
 
@@ -213,7 +213,7 @@ curl -N -X POST localhost:8000/tickets/reply-suggestion -H "Content-Type: applic
 
 Se o provider falhar no meio da geração (`midstream_error`), o cliente recebe `event: error` / `data: {"ticket_id": "...", "message": "A geração foi interrompida"}`, no formato de [documentacao/contract.md](documentacao/contract.md#f2--sugerir-resposta).
 
-**Nota de ambiente:** o primeiro trecho chega sempre antes da metade do tempo total da resposta (confirmado), mas o tempo *absoluto* até o primeiro chunk mediu 3-5s nesta sessão de desenvolvimento, não os 1,5s do contrato — porque o próprio `provider-fake`, chamado direto (sem app, sem gateway), já demora ~2,1-2,5s até o primeiro token neste ambiente (Docker Desktop/Windows), acima do TTFT de 0,8s documentado. Não é um buffer escondido na aplicação — confirmado medindo chunk a chunk com timestamp. Detalhe em [docs/adr/0004-modo-de-execucao.md](docs/adr/0004-modo-de-execucao.md).
+**Tempo até o primeiro trecho:** medido pela borda em 2026-12-12, com mediana de **0,98s** (7 de 8 amostras abaixo de 1,5s) e o provider chamado direto em 0,84s. O primeiro trecho sempre chega antes da metade do tempo total (~18-22s). Em sessões anteriores medimos 3-5s, porque o próprio `provider-fake` estava em ~2,1-2,5s até o primeiro token naquele ambiente. Detalhe em [docs/adr/0004-modo-de-execucao.md](docs/adr/0004-modo-de-execucao.md).
 
 ### F3 — Relatório de temas (assíncrono)
 
@@ -233,7 +233,7 @@ curl -s localhost:8000/reports/topics/<job_id>
 # 200 {"start": "...", "end": "...", "total_tickets": 5000, "topics": [...]}
 ```
 
-Se o relatório não conseguir terminar (ex.: os dois providers fora do ar), o status chega a `{"state": "failed", "reason": "..."}` em até 60s — testado: 10s.
+Se o relatório não conseguir terminar (ex.: os dois providers fora do ar), o status chega a `{"state": "failed", "reason": "..."}` em até 60s, com um motivo curto que diz qual lote falhou. Testado: 10,1s com os dois providers em `error_500` e 30,9s com os dois em `timeout`.
 
 ### F4 — Extração de dados (síncrono)
 
@@ -243,7 +243,7 @@ curl -s -X POST localhost:8000/tickets/extraction -H "Content-Type: application/
 # 200 {"ticket_id": "TK-00042", "order_number": "#605065", "product": null}
 ```
 
-Mesmo timeout de 15s de F1. Diferente de F1, sem fallback para modelo fraco (ver Tabela de fallback).
+Mesmo teto de 13s e mesmo `503` explícito da F1. Diferente da F1, não tem fallback para modelo fraco (ver Tabela de fallback).
 
 ## Troca de modelo
 
